@@ -11,6 +11,7 @@
 use std::hash::Hash;
 use std::marker;
 use std::ops::{Bound, Range};
+use std::pattern_types::pattern_type;
 
 use crate::{Delimiter, Level};
 
@@ -264,6 +265,13 @@ pub enum LitKind {
     ErrWithGuar,
 }
 
+pub type IntLitKind = pattern_type!(LitKind is Integer);
+pub type FloatLitKind = pattern_type!(LitKind is Float);
+pub type CharLitKind = pattern_type!(LitKind is Byte | Char);
+pub type StrLitKind = pattern_type!(
+    LitKind is Str | StrRaw(_) | ByteStr | ByteStrRaw(_) | CStr | CStrRaw(_)
+);
+
 rpc_encode_decode!(
     enum LitKind {
         Byte,
@@ -418,14 +426,14 @@ rpc_encode_decode!(
 );
 
 #[derive(Clone, Eq, PartialEq)]
-pub struct Literal<Span, Symbol> {
-    pub kind: LitKind,
+pub struct Literal<Kind, Span, Symbol> {
+    pub kind: Kind,
     pub symbol: Symbol,
     pub suffix: Option<Symbol>,
     pub span: Span,
 }
 
-compound_traits!(struct Literal<Span, Symbol> { kind, symbol, suffix, span });
+compound_traits!(struct Literal<Kind, Span, Symbol> { kind, symbol, suffix, span });
 
 #[derive(Clone)]
 pub enum TokenTree<TokenStream, Span, Symbol> {

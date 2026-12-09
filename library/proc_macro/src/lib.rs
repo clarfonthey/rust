@@ -22,6 +22,7 @@
 #![feature(staged_api)]
 #![feature(allow_internal_unstable)]
 #![feature(decl_macro)]
+#![feature(pattern_types)]
 #![feature(negative_impls)]
 #![feature(panic_can_unwind)]
 #![feature(restricted_std)]
@@ -44,14 +45,15 @@ mod diagnostic;
 mod escape;
 mod to_tokens;
 
-use core::convert::From;
-use core::ops::BitOr;
 use std::borrow::Cow;
+use std::convert::From;
 use std::ffi::{CStr, CString};
-use std::ops::{Range, RangeBounds};
+use std::fmt::NumBuffer;
+use std::ops::{BitOr, Range, RangeBounds};
 use std::path::PathBuf;
+use std::pattern_types::pat_type;
 use std::str::FromStr;
-use std::{error, fmt};
+use std::{error, fmt, mem};
 
 #[unstable(feature = "proc_macro_diagnostic", issue = "54140")]
 pub use diagnostic::{Diagnostic, Level, MultiSpan};
@@ -217,6 +219,29 @@ pub enum ConversionErrorKind {
     FailedToUnescape(EscapeError),
     /// Trying to convert a literal with the wrong type.
     InvalidLiteralKind,
+}
+
+/// Error returned when trying to parse an invalid literal.
+#[unstable(feature = "proc_macro_value", issue = "136652")]
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct InvalidLiteralError(bridge::client::Span);
+impl InvalidLiteralError {
+    /// Gets the span of the literal that was invalid.
+    #[unstable(feature = "proc_macro_value", issue = "136652")]
+    pub fn span(&self) -> Span {
+        Span(self.0.clone())
+    }
+}
+impl fmt::Display for InvalidLiteralKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid literal")
+    }
+}
+impl fmt::Debug for InvalidLiteralError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid literal at {:?}", self.0)
+    }
 }
 
 /// Determines whether proc_macro has been made accessible to the currently
@@ -1271,14 +1296,148 @@ impl fmt::Debug for Ident {
 /// Boolean literals like `true` and `false` do not belong here, they are `Ident`s.
 #[derive(Clone)]
 #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
-pub struct Literal(bridge::Literal<bridge::client::Span, bridge::client::Symbol>);
+pub struct Literal(bridge::Literal<bridge::LitKind, bridge::client::Span, bridge::client::Symbol>);
+impl Literal {
+    /// Categorizes a literal according to its type.
+    ///
+    /// Note that this can fail if a literal is invalid, which might happen if the compiler tries
+    /// to recover from parsing errors.
+    // FIXME: is that true?
+    #[unstable(feature = "proc_macro_value", issue = "136652")]
+    pub fn kind(&self) -> Result<LiteralKind, InvalidLiteralError> {
+        Ok(match self.0.kind {
+            bridge::LitKind::Integer => LiteralKind::Int(IntLiteral(
+                // SAFETY: We checked the kind and it matches.
+                unsafe { mem::transmute(self.0) },
+            )),
+            bridge::LitKind::Float => LiteralKind::Float(FloatLiteral(
+                // SAFETY: We checked the kind and it matches.
+                unsafe { mem::transmute(self.0) },
+            )),
+            bridge::LitKind::Byte | bridge::LitKind::Char => LiteralKind::Char(CharLiteral(
+                // SAFETY: We checked the kind and it matches.
+                unsafe { mem::transmute(self.0) },
+            )),
+            bridge::LitKind::Str
+            | bridge::LitKind::StrRaw(_)
+            | bridge::LitKind::ByteStr
+            | bridge::LitKind::ByteStrRaw(_)
+            | bridge::LitKind::CStr
+            | bridge::LitKind::CStrRaw(_) => LiteralKind::String(StringLiteral(
+                // SAFETY: We checked the kind and it matches.
+                unsafe { mem::transmute(self.0) },
+            )),
+            bridge::LitKind::ErrWithGuar => return Err(InvalidLiteralError(self.0.span.clone())),
+        })
+    }
+}
+
+/// Categorized [`Literal`] type.
+#[derive(Clone)]
+#[unstable(feature = "proc_macro_value", issue = "136652")]
+#[non_exhaustive]
+pub enum LiteralKind {
+    /// Integer literal.
+    Int(IntLiteral),
+
+    /// Float literal.
+    Float(FloatLiteral),
+
+    /// Character literal.
+    ///
+    /// This includes byte literals.
+    Char(CharLiteral),
+
+    /// String literal.
+    ///
+    /// This includes byte strings and C-strings.
+    String(StringLiteral),
+}
+
+/// Integer [`LiteralKind`].
+#[derive(Clone)]
+#[unstable(feature = "proc_macro_value", issue = "136652")]
+pub struct IntLiteral(
+    bridge::Literal<bridge::IntLitKind, bridge::client::Span, bridge::client::Symbol>,
+);
+impl IntLiteral {
+    /// Gets suffix for literal as an [`Ident`], if one exists.
+    #[unstable(feature = "proc_macro_value", issue = "136652")]
+    pub fn suffix(&self) -> Option<Ident> {
+        self.0.suffix.clone().map(Ident)
+    }
+
+    /// Get an unsuffixed version of this literal.
+    #[unstable(feature = "proc_macro_value", issue = "136652")]
+    pub fn unsuffixed(&self) -> IntLiteral {
+        IntLiteral(bridge::Literal { suffix: None, ..self.0 })
+    }
+}
+impl From<IntLiteral> for Literal {
+    fn from(value: IntLiteral) -> Self {
+        Literal(value.0)
+    }
+}
+
+/// Floating point [`LiteralKind`].
+#[derive(Clone)]
+#[unstable(feature = "proc_macro_value", issue = "136652")]
+pub struct FloatLiteral(
+    bridge::Literal<bridge::FloatLitKind, bridge::client::Span, bridge::client::Symbol>,
+);
+impl FloatLiteral {
+    /// Gets suffix for literal as an [`Ident`], if one exists.
+    #[unstable(feature = "proc_macro_value", issue = "136652")]
+    pub fn suffix(&self) -> Option<Ident> {
+        self.0.suffix.clone().map(Ident)
+    }
+
+    /// Get an unsuffixed version of this literal.
+    #[unstable(feature = "proc_macro_value", issue = "136652")]
+    pub fn unsuffixed(&self) -> FloatLiteral {
+        FloatLiteral(bridge::Literal { suffix: None, ..self.0 })
+    }
+}
+impl From<FloatLiteral> for Literal {
+    fn from(value: FloatLiteral) -> Self {
+        Literal(value.0)
+    }
+}
+
+/// Character [`LiteralKind`].
+///
+/// Includes byte characters.
+#[derive(Clone)]
+#[unstable(feature = "proc_macro_value", issue = "136652")]
+pub struct CharLiteral(
+    bridge::Literal<bridge::CharLitKind, bridge::client::Span, bridge::client::Symbol>,
+);
+impl From<CharLiteral> for Literal {
+    fn from(value: CharLiteral) -> Self {
+        Literal(value.0)
+    }
+}
+
+/// String [`LiteralKind`].
+///
+/// Includes byte strings and C-strings.
+#[derive(Clone)]
+#[unstable(feature = "proc_macro_value", issue = "136652")]
+pub struct StringLiteral(
+    bridge::Literal<bridge::StrLitKind, bridge::client::Span, bridge::client::Symbol>,
+);
+impl From<StringLiteral> for Literal {
+    fn from(value: StringLiteral) -> Self {
+        Literal(value.0)
+    }
+}
 
 macro_rules! suffixed_int_literals {
-    ($($name:ident => $kind:ident,)*) => ($(
+    ($t:ident: $($(#[$attr:meta])* $name:ident => $kind:ident,)*) => ($(
         /// Creates a new suffixed integer literal with the specified value.
         ///
         /// This function will create an integer like `1u32` where the integer
-        /// value specified is the first part of the token and the integral is
+        /// value specified is the first part of the token and the integer is
         /// also suffixed at the end.
         /// Literals created from negative numbers might not survive round-trips through
         /// `TokenStream` or strings and may be broken into two tokens (`-` and positive literal).
@@ -1286,9 +1445,9 @@ macro_rules! suffixed_int_literals {
         /// Literals created through this method have the `Span::call_site()`
         /// span by default, which can be configured with the `set_span` method
         /// below.
-        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
-        pub fn $name(n: $kind) -> Literal {
-            Literal(bridge::Literal {
+        $(#[$attr])*
+        pub fn $name(n: $kind) -> $t {
+            $t(bridge::Literal {
                 kind: bridge::LitKind::Integer,
                 symbol: bridge::client::Symbol::new(&n.to_string()),
                 suffix: Some(bridge::client::Symbol::new(stringify!($kind))),
@@ -1299,7 +1458,7 @@ macro_rules! suffixed_int_literals {
 }
 
 macro_rules! unsuffixed_int_literals {
-    ($($name:ident => $kind:ident,)*) => ($(
+    ($t:ident: $($(#[$attr:meta])* $name:ident => $kind:ident,)*) => ($(
         /// Creates a new unsuffixed integer literal with the specified value.
         ///
         /// This function will create an integer like `1` where the integer
@@ -1313,9 +1472,9 @@ macro_rules! unsuffixed_int_literals {
         /// Literals created through this method have the `Span::call_site()`
         /// span by default, which can be configured with the `set_span` method
         /// below.
-        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
-        pub fn $name(n: $kind) -> Literal {
-            Literal(bridge::Literal {
+        $(#[$attr])*
+        pub fn $name(n: $kind) -> $t {
+            $t(bridge::Literal {
                 kind: bridge::LitKind::Integer,
                 symbol: bridge::client::Symbol::new(&n.to_string()),
                 suffix: None,
@@ -1325,8 +1484,81 @@ macro_rules! unsuffixed_int_literals {
     )*)
 }
 
+macro_rules! suffixed_float_literals {
+    ($t:ident: $($(#[$attr:meta])* $name:ident => $kind:ident,)*) => ($(
+        /// Creates a new suffixed floating-point literal with the specified value.
+        ///
+        /// This constructor will create a literal like `1.0f32` where the value
+        /// specified is the first part of the token and the number is also
+        /// suffixed at the end.
+        /// Literals created from negative numbers might not survive roundtrips through
+        /// `TokenStream` or strings and may be broken into two tokens (`-` and positive literal).
+        ///
+        /// Literals created through this method have the `Span::call_site()`
+        /// span by default, which can be configured with the `set_span` method
+        /// below.
+        ///
+        /// # Panics
+        ///
+        /// This function requires that the specified float is finite, for
+        /// example if it is infinity or NaN this function will panic.
+        $(#[$attr])*
+        pub fn $name(n: $kind) -> $t {
+            if !n.is_finite() {
+                panic!("Invalid float literal {n}");
+            }
+            $t(bridge::Literal {
+                kind: bridge::LitKind::Float,
+                symbol: bridge::client::Symbol::new(&n.to_string()),
+                suffix: Some(bridge::client::Symbol::new(stringify!($kind))),
+                span: Span::call_site().0,
+            })
+        }
+
+    )*)
+}
+
+macro_rules! unsuffixed_float_literals {
+    ($t:ident: $($(#[$attr:meta])* $name:ident => $kind:ident,)*) => ($(
+        /// Creates a new unsuffixed floating-point literal with the specified value.
+        ///
+        /// This function will create a float like `1.0` where the float
+        /// value specified is the first part of the token. No suffix is
+        /// specified on this token, meaning that invocations like
+        /// `Literal::f32_unsuffixed(1.0)` are equivalent to
+        /// `Literal::f64_unsuffixed(1.0)`.
+        /// Literals created from negative numbers might not survive roundtrips through
+        /// `TokenStream` or strings and may be broken into two tokens (`-` and positive literal).
+        ///
+        /// Literals created through this method have the `Span::call_site()`
+        /// span by default, which can be configured with the `set_span` method
+        /// below.
+        ///
+        /// # Panics
+        ///
+        /// This function requires that the specified float is finite, for
+        /// example if it is infinity or NaN this function will panic.
+        $(#[$attr])*
+        pub fn $name(n: $kind) -> $t {
+            if !n.is_finite() {
+                panic!("Invalid float literal {n}");
+            }
+            let mut repr = n.to_string();
+            if !repr.contains('.') {
+                repr.push_str(".0");
+            }
+            $t(bridge::Literal {
+                kind: bridge::LitKind::Float,
+                symbol: bridge::client::Symbol::new(&repr),
+                suffix: None,
+                span: Span::call_site().0,
+            })
+        }
+    )*)
+}
+
 macro_rules! integer_values {
-    ($($nb:ident => $fn_name:ident,)+) => {
+    ($($(#[$attr:meta])* $fn_name:ident => $kind:ident,)*) => {
         $(
             #[doc = concat!(
                 "Returns the unescaped `",
@@ -1334,17 +1566,17 @@ macro_rules! integer_values {
                 "` value if the literal is a `",
                 stringify!($nb),
                 "` or if it's an \"unmarked\" integer which doesn't overflow.")]
-            #[unstable(feature = "proc_macro_value", issue = "136652")]
-            pub fn $fn_name(&self) -> Result<$nb, ConversionErrorKind> {
+            $(#[$attr])*
+            pub fn $fn_name(&self) -> Result<$kind, ConversionErrorKind> {
                 if self.0.kind != bridge::LitKind::Integer {
                     return Err(ConversionErrorKind::InvalidLiteralKind);
                 }
                 self.with_symbol_and_suffix(|symbol, suffix| {
                     match suffix {
-                        stringify!($nb) | "" => {
+                        stringify!($kind) | "" => {
                             let symbol = strip_underscores(symbol);
                             let (number, base) = parse_number(&symbol);
-                            $nb::from_str_radix(&number, base as u32).map_err(|_| ConversionErrorKind::InvalidLiteralKind)
+                            <$kind>::from_str_radix(&number, base as u32).map_err(|_| ConversionErrorKind::InvalidLiteralKind)
                         }
                         _ => Err(ConversionErrorKind::InvalidLiteralKind),
                     }
@@ -1355,7 +1587,7 @@ macro_rules! integer_values {
 }
 
 macro_rules! float_values {
-    ($($nb:ident => $fn_name:ident,)+) => {
+    ($($(#[$attr:meta])* $fn_name:ident => $kind:ident,)*) => {
         $(
             #[doc = concat!(
                 "Returns the unescaped `",
@@ -1363,22 +1595,141 @@ macro_rules! float_values {
                 "` value if the literal is a `",
                 stringify!($nb),
                 "` or if it's an \"unmarked\" float which doesn't overflow.")]
-            #[unstable(feature = "proc_macro_value", issue = "136652")]
-            pub fn $fn_name(&self) -> Result<$nb, ConversionErrorKind> {
+            $(#[$attr])*
+            pub fn $fn_name(&self) -> Result<$kind, ConversionErrorKind> {
                 if self.0.kind != bridge::LitKind::Float {
                     return Err(ConversionErrorKind::InvalidLiteralKind);
                 }
                 self.with_symbol_and_suffix(|symbol, suffix| {
                     match suffix {
-                        stringify!($nb) | "" => {
+                        stringify!($kind) | "" => {
                             let number = strip_underscores(symbol);
-                            $nb::from_str(&number).map_err(|_| ConversionErrorKind::InvalidLiteralKind)
+                            <$kind>::from_str(&number).map_err(|_| ConversionErrorKind::InvalidLiteralKind)
                         }
                         _ => Err(ConversionErrorKind::InvalidLiteralKind),
                     }
                 })
             }
         )+
+    }
+}
+
+impl IntLiteral {
+    suffixed_int_literals! {
+        IntLiteral:
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u8_suffixed => u8,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u16_suffixed => u16,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u32_suffixed => u32,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u64_suffixed => u64,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u128_suffixed => u128,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        usize_suffixed => usize,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i8_suffixed => i8,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i16_suffixed => i16,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i32_suffixed => i32,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i64_suffixed => i64,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i128_suffixed => i128,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        isize_suffixed => isize,
+    }
+
+    unsuffixed_int_literals! {
+        IntLiteral:
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u8_unsuffixed => u8,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u16_unsuffixed => u16,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u32_unsuffixed => u32,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u64_unsuffixed => u64,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u128_unsuffixed => u128,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        usize_unsuffixed => usize,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i8_unsuffixed => i8,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i16_unsuffixed => i16,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i32_unsuffixed => i32,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i64_unsuffixed => i64,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i128_unsuffixed => i128,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        isize_unsuffixed => isize,
+    }
+
+    integer_values! {
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u8_value => u8,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u16_value => u16,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u32_value => u32,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u64_value => u64,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        u128_value => u128,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i8_value => i8,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i16_value => i16,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i32_value => i32,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i64_value => i64,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        i128_value => i128,
+    }
+}
+
+impl FloatLiteral {
+    suffixed_float_literals!(
+        FloatLiteral:
+        #[unstable(feature = "f16", issue = "116909")]
+        f16_suffixed => f16,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        f32_suffixed => f32,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        f64_suffixed => f64,
+        #[unstable(feature = "f128", issue = "116909")]
+        f128_suffixed => f128,
+    );
+
+    unsuffixed_float_literals!(
+        FloatLiteral:
+        #[unstable(feature = "f16", issue = "116909")]
+        f16_unsuffixed => f16,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        f32_unsuffixed => f32,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        f64_unsuffixed => f64,
+        #[unstable(feature = "f128", issue = "116909")]
+        f128_unsuffixed => f128,
+    );
+
+    float_values! {
+        // #[unstable(feature = "f16", issue = "116909")]
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        f16 => f16_value,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        f32 => f32_value,
+        #[unstable(feature = "proc_macro_value", issue = "136652")]
+        f64 => f64_value,
+        // FIXME: `f128` doesn't implement `FromStr` for the moment so we cannot obtain it from
+        // a `&str`.
     }
 }
 
@@ -1393,124 +1744,84 @@ impl Literal {
     }
 
     suffixed_int_literals! {
+        Literal:
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         u8_suffixed => u8,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         u16_suffixed => u16,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         u32_suffixed => u32,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         u64_suffixed => u64,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         u128_suffixed => u128,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         usize_suffixed => usize,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         i8_suffixed => i8,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         i16_suffixed => i16,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         i32_suffixed => i32,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         i64_suffixed => i64,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         i128_suffixed => i128,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         isize_suffixed => isize,
     }
 
     unsuffixed_int_literals! {
+        Literal:
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         u8_unsuffixed => u8,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         u16_unsuffixed => u16,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         u32_unsuffixed => u32,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         u64_unsuffixed => u64,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         u128_unsuffixed => u128,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         usize_unsuffixed => usize,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         i8_unsuffixed => i8,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         i16_unsuffixed => i16,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         i32_unsuffixed => i32,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         i64_unsuffixed => i64,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         i128_unsuffixed => i128,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
         isize_unsuffixed => isize,
     }
 
-    /// Creates a new unsuffixed floating-point literal.
-    ///
-    /// This constructor is similar to those like `Literal::i8_unsuffixed` where
-    /// the float's value is emitted directly into the token but no suffix is
-    /// used, so it may be inferred to be a `f64` later in the compiler.
-    /// Literals created from negative numbers might not survive roundtrips through
-    /// `TokenStream` or strings and may be broken into two tokens (`-` and positive literal).
-    ///
-    /// # Panics
-    ///
-    /// This function requires that the specified float is finite, for
-    /// example if it is infinity or NaN this function will panic.
-    #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
-    pub fn f32_unsuffixed(n: f32) -> Literal {
-        if !n.is_finite() {
-            panic!("Invalid float literal {n}");
-        }
-        let mut repr = n.to_string();
-        if !repr.contains('.') {
-            repr.push_str(".0");
-        }
-        Literal::new(bridge::LitKind::Float, &repr, None)
-    }
+    suffixed_float_literals!(
+        FloatLiteral:
+        #[unstable(feature = "f16", issue = "116909")]
+        f16_suffixed => f16,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
+        f32_suffixed => f32,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
+        f64_suffixed => f64,
+        #[unstable(feature = "f128", issue = "116909")]
+        f128_suffixed => f128,
+    );
 
-    /// Creates a new suffixed floating-point literal.
-    ///
-    /// This constructor will create a literal like `1.0f32` where the value
-    /// specified is the preceding part of the token and `f32` is the suffix of
-    /// the token. This token will always be inferred to be an `f32` in the
-    /// compiler.
-    /// Literals created from negative numbers might not survive roundtrips through
-    /// `TokenStream` or strings and may be broken into two tokens (`-` and positive literal).
-    ///
-    /// # Panics
-    ///
-    /// This function requires that the specified float is finite, for
-    /// example if it is infinity or NaN this function will panic.
-    #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
-    pub fn f32_suffixed(n: f32) -> Literal {
-        if !n.is_finite() {
-            panic!("Invalid float literal {n}");
-        }
-        Literal::new(bridge::LitKind::Float, &n.to_string(), Some("f32"))
-    }
-
-    /// Creates a new unsuffixed floating-point literal.
-    ///
-    /// This constructor is similar to those like `Literal::i8_unsuffixed` where
-    /// the float's value is emitted directly into the token but no suffix is
-    /// used, so it may be inferred to be a `f64` later in the compiler.
-    /// Literals created from negative numbers might not survive roundtrips through
-    /// `TokenStream` or strings and may be broken into two tokens (`-` and positive literal).
-    ///
-    /// # Panics
-    ///
-    /// This function requires that the specified float is finite, for
-    /// example if it is infinity or NaN this function will panic.
-    #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
-    pub fn f64_unsuffixed(n: f64) -> Literal {
-        if !n.is_finite() {
-            panic!("Invalid float literal {n}");
-        }
-        let mut repr = n.to_string();
-        if !repr.contains('.') {
-            repr.push_str(".0");
-        }
-        Literal::new(bridge::LitKind::Float, &repr, None)
-    }
-
-    /// Creates a new suffixed floating-point literal.
-    ///
-    /// This constructor will create a literal like `1.0f64` where the value
-    /// specified is the preceding part of the token and `f64` is the suffix of
-    /// the token. This token will always be inferred to be an `f64` in the
-    /// compiler.
-    /// Literals created from negative numbers might not survive roundtrips through
-    /// `TokenStream` or strings and may be broken into two tokens (`-` and positive literal).
-    ///
-    /// # Panics
-    ///
-    /// This function requires that the specified float is finite, for
-    /// example if it is infinity or NaN this function will panic.
-    #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
-    pub fn f64_suffixed(n: f64) -> Literal {
-        if !n.is_finite() {
-            panic!("Invalid float literal {n}");
-        }
-        Literal::new(bridge::LitKind::Float, &n.to_string(), Some("f64"))
-    }
+    unsuffixed_float_literals!(
+        FloatLiteral:
+        #[unstable(feature = "f16", issue = "116909")]
+        f16_unsuffixed => f16,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
+        f32_unsuffixed => f32,
+        #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
+        f64_unsuffixed => f64,
+        #[unstable(feature = "f128", issue = "116909")]
+        f128_unsuffixed => f128,
+    );
 
     /// String literal.
     #[stable(feature = "proc_macro_lib2", since = "1.29.0")]
@@ -1774,28 +2085,6 @@ impl Literal {
             }
             _ => Err(ConversionErrorKind::InvalidLiteralKind),
         })
-    }
-
-    integer_values! {
-        u8 => u8_value,
-        u16 => u16_value,
-        u32 => u32_value,
-        u64 => u64_value,
-        u128 => u128_value,
-        i8 => i8_value,
-        i16 => i16_value,
-        i32 => i32_value,
-        i64 => i64_value,
-        i128 => i128_value,
-    }
-
-    float_values! {
-        f16 => f16_value,
-        f32 => f32_value,
-        f64 => f64_value,
-        // FIXME: `f128` doesn't implement `FromStr` for the moment so we cannot obtain it from
-        // a `&str`. To be uncommented when it's added.
-        // f128 => f128_value,
     }
 }
 
